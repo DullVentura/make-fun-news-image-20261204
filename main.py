@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Copy the bundled world-news summary image to the output folder.
 
-The image (art.png, 1024x1024) sums up the world's news of Friday
-4 December 2026: 13 illustrated stories plus an index of 30 more,
-12 regions. It was drawn at build time; this script only checks that
-the file sitting next to it is a well-formed PNG and then places an
-identical copy at $MAKEFUN_OUTPUT_DIR/entry.png.
+The image (art.png, 1024x1024, sha256
+bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf)
+sums up the world's news of Friday 4 December 2026: 13 illustrated
+stories plus an index of 30 more, 12 regions. It was drawn at build
+time; this script only checks that the file sitting next to it is a
+well-formed PNG and then places an identical copy at
+$MAKEFUN_OUTPUT_DIR/entry.png.
 """
 
 import hashlib
