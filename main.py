@@ -60,6 +60,8 @@ def inspect_png(data):
     if stored_crc != actual_crc:
         fail("IHDR CRC mismatch")
 
+    # IEND is the PNG terminator: without it the file is truncated,
+    # so checking the last 12 bytes catches a cut-off copy.
     if data[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
         fail("file does not end with an IEND chunk")
     return width, height
