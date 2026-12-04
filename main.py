@@ -1,17 +1,29 @@
-"""Penyalin art.png untuk bounty news-image-20261204.
+#!/usr/bin/env python3
+"""Ship art.png for the make.fun bounty news-image-20261204 (v2).
 
-Satu-satunya tugas program ini: memastikan art.png yang duduk di folder
-yang sama dengan file ini adalah PNG 1024x1024 yang utuh, lalu menyalin
-byte-nya apa adanya ke $MAKEFUN_OUTPUT_DIR/entry.png (jatuh ke /output
-bila variabel itu tidak disetel).
+The poster itself is drawn by news-image-20261204-poster-v2.py (a
+build-time Pillow script that lives outside this folder). This file is
+the entry point: it only checks the finished PNG and copies it to the
+output directory. Python 3.13, standard library only, no network, no
+clock, no randomness — the bytes written are always identical to the
+bytes of art.png next to this file.
 
-Nilai yang diharapkan dari art.png:
-  sha256 : bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf
-  ukuran : 163051 byte
-  dimensi: 1024 x 1024
+Checks, in order:
+  1. art.png exists in the same folder as this script.
+  2. Its size is at most 1,048,576 bytes and exactly matches the
+     pinned byte count below.
+  3. It starts with the PNG signature.
+  4. Every chunk has a valid CRC-32, and the chunk stream ends with
+     a proper IEND chunk.
+  5. The IHDR chunk says 1024x1024, bit depth 8, colour type 2
+     (truecolour RGB).
+  6. Its SHA-256 matches the pinned digest below.
+  7. After copying to $MAKEFUN_OUTPUT_DIR/entry.png (or /output when
+     the variable is unset), the copy is read back and its SHA-256
+     must match again.
 
-Stdlib saja. Tanpa network. Deterministik: byte yang keluar sama persis
-dengan byte yang masuk, dan program menolak menulis bila ada yang janggal.
+Any failed check prints an ERROR line to stderr and exits with
+status 1, writing nothing to the output directory.
 """
 
 import hashlib
@@ -19,131 +31,105 @@ import os
 import struct
 import sys
 import zlib
-from pathlib import Path
 
-EXPECTED_DIGEST = "bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf"
-EXPECTED_SIZE = 163051
-SIDE_PX = 1024
-BYTE_CEILING = 1_048_576
+# Pinned identity of art.png v2 (written by poster-v2.py, 4 Dec 2026).
+# Recompute after redrawing: sha256sum art.png
+PINNED_SHA256 = "576148d7e89091b3eb8466895e3a9ebd1130fd342ccd398308754f97c03fe9c1"
+PINNED_BYTES = 146802
+
+MAX_BYTES = 1048576
+WANT_WIDTH = 1024
+WANT_HEIGHT = 1024
+WANT_BIT_DEPTH = 8
+WANT_COLOUR_TYPE = 2  # truecolour RGB
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-IEND_TRAILER = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
-class ArtworkProblem(Exception):
-    """Artwork tidak lolos validasi, jadi tidak disalin."""
+def fail(reason):
+    print("ERROR: " + reason, file=sys.stderr)
+    sys.exit(1)
 
 
-def _bail(message):
-    raise ArtworkProblem(message)
-
-
-def _read_source(path):
-    """Baca art.png, tolak bila ukurannya melewati batas atau bukan PNG."""
-    try:
-        blob = path.read_bytes()
-    except OSError as exc:
-        _bail(f"tidak bisa membaca {path}: {exc}")
-    if len(blob) > BYTE_CEILING:
-        _bail(f"ukuran {path} {len(blob)} byte melewati batas {BYTE_CEILING} byte")
-    if len(blob) < len(PNG_MAGIC) or blob[:8] != PNG_MAGIC:
-        _bail(f"signature PNG {path} tidak cocok")
-    return blob
-
-
-def _iter_chunks(blob):
-    """Jalani chunk demi chunk, hasilkan (nama, isi, crc_tersimpan)."""
-    pos = len(PNG_MAGIC)
+def walk_chunks(blob):
+    """Yield (kind, payload) for each chunk; verify CRCs as we go."""
+    if blob[:8] != PNG_MAGIC:
+        fail("not a PNG file (bad signature)")
+    pos = 8
+    seen_iend = False
     while pos < len(blob):
         if pos + 8 > len(blob):
-            _bail("chunk terpotong: header panjangnya tidak lengkap")
-        (length,) = struct.unpack(">I", blob[pos:pos + 4])
-        name = blob[pos + 4:pos + 8]
-        end = pos + 8 + length + 4
-        if end > len(blob):
-            _bail(f"chunk {name.decode('latin-1')} terpotong di tengah data")
-        payload = blob[pos + 8:pos + 8 + length]
-        (stored_crc,) = struct.unpack(">I", blob[pos + 8 + length:end])
-        yield name, payload, stored_crc
-        pos = end
+            fail("truncated chunk header at offset %d" % pos)
+        length, kind = struct.unpack(">I4s", blob[pos:pos + 8])
+        body_start = pos + 8
+        body_end = body_start + length
+        if body_end + 4 > len(blob):
+            fail("truncated chunk %r at offset %d" % (kind, pos))
+        payload = blob[body_start:body_end]
+        stored_crc, = struct.unpack(">I", blob[body_end:body_end + 4])
+        actual_crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            fail("bad CRC in chunk %r at offset %d" % (kind, pos))
+        yield kind, payload
+        pos = body_end + 4
+        if kind == b"IEND":
+            seen_iend = True
+            break
+    if not seen_iend:
+        fail("no closing IEND chunk")
+    if pos != len(blob):
+        fail("trailing bytes after IEND chunk")
 
 
-def _check_artwork(blob, path):
-    """Validasi isi PNG lewat pemindaian chunk; kembalikan (lebar, tinggi)."""
-    ihdr_seen = False
-    iend_seen = False
-    names_seen = []
-    width = height = None
-    for index, (name, payload, stored_crc) in enumerate(_iter_chunks(blob)):
-        names_seen.append(name)
-        if index == 0 and name != b"IHDR":
-            _bail(f"chunk pertama {path} adalah {name.decode('latin-1')}, harus IHDR")
-        actual_crc = zlib.crc32(name + payload) & 0xFFFFFFFF
-        if actual_crc != stored_crc:
-            _bail(f"CRC chunk {name.decode('latin-1')} di {path} tidak cocok")
-        if name == b"IHDR":
-            if ihdr_seen:
-                _bail(f"chunk IHDR ganda di {path}")
-            ihdr_seen = True
-            if len(payload) != 13:
-                _bail(f"isi IHDR {path} harus 13 byte, ketemu {len(payload)}")
-            width, height, depth, colour, comp, filt, interlace = struct.unpack(
-                ">IIBBBBB", payload
-            )
-            if (width, height) != (SIDE_PX, SIDE_PX):
-                _bail(f"dimensi {path} {width}x{height}, harus {SIDE_PX}x{SIDE_PX}")
-            if depth != 8:
-                _bail(f"bit depth {path} {depth}, harus 8")
-            if colour != 2:
-                _bail(f"colour type {path} {colour}, harus 2 (RGB truecolour)")
-            if comp != 0 or filt != 0:
-                _bail(f"metode kompresi/filter {path} tidak standar")
-            if interlace not in (0, 1):
-                _bail(f"nilai interlace {path} {interlace} tidak dikenal")
-        elif name == b"IEND":
-            iend_seen = True
-            if len(payload) != 0:
-                _bail(f"chunk IEND {path} harus kosong")
-    if not ihdr_seen:
-        _bail(f"tidak ada chunk IHDR di {path}")
-    if b"IDAT" not in names_seen:
-        _bail(f"tidak ada chunk IDAT di {path} (PNG tanpa data piksel)")
-    if not iend_seen:
-        _bail(f"tidak ada chunk IEND di {path}")
-    if blob[-12:] != IEND_TRAILER:
-        _bail(f"12 byte terakhir {path} bukan chunk IEND yang benar")
-    return width, height
+def check_image(blob):
+    """Validate size, dimensions and format of the PNG bytes."""
+    if len(blob) > MAX_BYTES:
+        fail("art.png is %d bytes, over the 1 MiB limit" % len(blob))
+    if len(blob) != PINNED_BYTES:
+        fail("art.png is %d bytes, expected %d" % (len(blob), PINNED_BYTES))
+    chunks = list(walk_chunks(blob))
+    first_kind, ihdr = chunks[0]
+    if first_kind != b"IHDR":
+        fail("first chunk is %r, expected IHDR" % first_kind)
+    width, height, depth, colour = struct.unpack(">IIBB", ihdr[:10])
+    if (width, height) != (WANT_WIDTH, WANT_HEIGHT):
+        fail("dimensions are %dx%d, expected 1024x1024" % (width, height))
+    if depth != WANT_BIT_DEPTH:
+        fail("bit depth is %d, expected 8" % depth)
+    if colour != WANT_COLOUR_TYPE:
+        fail("colour type is %d, expected 2 (truecolour RGB)" % colour)
+    digest = hashlib.sha256(blob).hexdigest()
+    if digest != PINNED_SHA256:
+        fail("sha256 mismatch: got %s" % digest)
+    return digest
 
 
-def _digest(blob):
-    return hashlib.sha256(blob).hexdigest()
-
-
-def main():
-    here = Path(__file__).resolve().parent
-    source = here / "art.png"
+def run():
+    here = os.path.dirname(os.path.abspath(__file__))
+    source_path = os.path.join(here, "art.png")
     try:
-        blob = _read_source(source)
-        width, height = _check_artwork(blob, source)
-        digest = _digest(blob)
-        if digest != EXPECTED_DIGEST:
-            _bail(f"sha256 {source} {digest} tidak sama dengan yang diharapkan")
-        if len(blob) != EXPECTED_SIZE:
-            _bail(f"ukuran {source} {len(blob)} byte, diharapkan {EXPECTED_SIZE}")
-        out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
-        out_dir.mkdir(parents=True, exist_ok=True)
-        target = out_dir / "entry.png"
-        target.write_bytes(blob)
-        if _digest(target.read_bytes()) != digest:
-            _bail(f"salinan {target} rusak: sha256 berubah setelah ditulis")
-        print(f"OK {target} {len(blob)} bytes {width}x{height} sha256={digest}")
-        return 0
-    except ArtworkProblem as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        with open(source_path, "rb") as handle:
+            blob = handle.read()
     except OSError as exc:
-        print(f"ERROR: gagal menulis output: {exc}", file=sys.stderr)
-        return 1
+        fail("cannot read art.png: %s" % exc)
+    digest = check_image(blob)
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+    except OSError as exc:
+        fail("cannot create output directory %s: %s" % (out_dir, exc))
+    target = os.path.join(out_dir, "entry.png")
+    try:
+        with open(target, "wb") as handle:
+            handle.write(blob)
+        with open(target, "rb") as handle:
+            copied = handle.read()
+    except OSError as exc:
+        fail("cannot write or re-read %s: %s" % (target, exc))
+    if hashlib.sha256(copied).hexdigest() != digest:
+        fail("copied file sha256 differs from art.png")
+    print("OK: entry.png written to %s (%d bytes, sha256 %s)"
+          % (target, len(blob), digest))
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run()
