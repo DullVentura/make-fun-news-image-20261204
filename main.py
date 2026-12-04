@@ -1,13 +1,17 @@
-#!/usr/bin/env python3
-"""Copy the bundled world-news summary image to the output folder.
+"""Penyalin art.png untuk bounty news-image-20261204.
 
-The image (art.png, 1024x1024, sha256
-bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf)
-sums up the world's news of Friday 4 December 2026: 13 illustrated
-stories plus an index of 30 more, 12 regions. It was drawn at build
-time; this script only checks that the file sitting next to it is a
-well-formed PNG and then places an identical copy at
-$MAKEFUN_OUTPUT_DIR/entry.png.
+Satu-satunya tugas program ini: memastikan art.png yang duduk di folder
+yang sama dengan file ini adalah PNG 1024x1024 yang utuh, lalu menyalin
+byte-nya apa adanya ke $MAKEFUN_OUTPUT_DIR/entry.png (jatuh ke /output
+bila variabel itu tidak disetel).
+
+Nilai yang diharapkan dari art.png:
+  sha256 : bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf
+  ukuran : 163051 byte
+  dimensi: 1024 x 1024
+
+Stdlib saja. Tanpa network. Deterministik: byte yang keluar sama persis
+dengan byte yang masuk, dan program menolak menulis bila ada yang janggal.
 """
 
 import hashlib
@@ -17,77 +21,128 @@ import sys
 import zlib
 from pathlib import Path
 
+EXPECTED_DIGEST = "bd69216783f892ccde0df425226b9818320360eb58a316203bc793f9310e2caf"
+EXPECTED_SIZE = 163051
+SIDE_PX = 1024
+BYTE_CEILING = 1_048_576
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-MAX_BYTES = 1 << 20
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
+IEND_TRAILER = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
-def fail(message):
-    print(f"error: {message}", file=sys.stderr)
-    raise SystemExit(1)
+class ArtworkProblem(Exception):
+    """Artwork tidak lolos validasi, jadi tidak disalin."""
 
 
-def inspect_png(data):
-    """Run every structural check we care about; return (width, height)."""
-    if len(data) < 8 or data[:8] != PNG_MAGIC:
-        fail("not a PNG file (bad signature)")
-    if len(data) > MAX_BYTES:
-        fail(f"file too large: {len(data)} bytes, limit is {MAX_BYTES}")
-    if len(data) < 8 + 8 + 13 + 4 + 12:
-        fail("file too short to hold IHDR and IEND")
+def _bail(message):
+    raise ArtworkProblem(message)
 
-    chunk_len = struct.unpack(">I", data[8:12])[0]
-    chunk_tag = data[12:16]
-    if chunk_tag != b"IHDR":
-        fail(f"first chunk is {chunk_tag!r}, expected IHDR")
-    if chunk_len != 13:
-        fail(f"IHDR length is {chunk_len}, expected 13")
 
-    ihdr = data[16:29]
-    width, height = struct.unpack(">II", ihdr[:8])
-    depth = ihdr[8]
-    colour = ihdr[9]
-    if depth != 8:
-        fail(f"bit depth is {depth}, expected 8")
-    if colour != 2:
-        fail(f"colour type is {colour}, expected 2 (truecolour RGB)")
-    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-        fail(f"dimensions are {width}x{height}, expected 1024x1024")
+def _read_source(path):
+    """Baca art.png, tolak bila ukurannya melewati batas atau bukan PNG."""
+    try:
+        blob = path.read_bytes()
+    except OSError as exc:
+        _bail(f"tidak bisa membaca {path}: {exc}")
+    if len(blob) > BYTE_CEILING:
+        _bail(f"ukuran {path} {len(blob)} byte melewati batas {BYTE_CEILING} byte")
+    if len(blob) < len(PNG_MAGIC) or blob[:8] != PNG_MAGIC:
+        _bail(f"signature PNG {path} tidak cocok")
+    return blob
 
-    stored_crc = struct.unpack(">I", data[29:33])[0]
-    actual_crc = zlib.crc32(b"IHDR" + ihdr) & 0xFFFFFFFF
-    if stored_crc != actual_crc:
-        fail("IHDR CRC mismatch")
 
-    # IEND is the PNG terminator: without it the file is truncated,
-    # so checking the last 12 bytes catches a cut-off copy.
-    if data[-12:] != b"\x00\x00\x00\x00IEND\xaeB`\x82":
-        fail("file does not end with an IEND chunk")
+def _iter_chunks(blob):
+    """Jalani chunk demi chunk, hasilkan (nama, isi, crc_tersimpan)."""
+    pos = len(PNG_MAGIC)
+    while pos < len(blob):
+        if pos + 8 > len(blob):
+            _bail("chunk terpotong: header panjangnya tidak lengkap")
+        (length,) = struct.unpack(">I", blob[pos:pos + 4])
+        name = blob[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(blob):
+            _bail(f"chunk {name.decode('latin-1')} terpotong di tengah data")
+        payload = blob[pos + 8:pos + 8 + length]
+        (stored_crc,) = struct.unpack(">I", blob[pos + 8 + length:end])
+        yield name, payload, stored_crc
+        pos = end
+
+
+def _check_artwork(blob, path):
+    """Validasi isi PNG lewat pemindaian chunk; kembalikan (lebar, tinggi)."""
+    ihdr_seen = False
+    iend_seen = False
+    names_seen = []
+    width = height = None
+    for index, (name, payload, stored_crc) in enumerate(_iter_chunks(blob)):
+        names_seen.append(name)
+        if index == 0 and name != b"IHDR":
+            _bail(f"chunk pertama {path} adalah {name.decode('latin-1')}, harus IHDR")
+        actual_crc = zlib.crc32(name + payload) & 0xFFFFFFFF
+        if actual_crc != stored_crc:
+            _bail(f"CRC chunk {name.decode('latin-1')} di {path} tidak cocok")
+        if name == b"IHDR":
+            if ihdr_seen:
+                _bail(f"chunk IHDR ganda di {path}")
+            ihdr_seen = True
+            if len(payload) != 13:
+                _bail(f"isi IHDR {path} harus 13 byte, ketemu {len(payload)}")
+            width, height, depth, colour, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", payload
+            )
+            if (width, height) != (SIDE_PX, SIDE_PX):
+                _bail(f"dimensi {path} {width}x{height}, harus {SIDE_PX}x{SIDE_PX}")
+            if depth != 8:
+                _bail(f"bit depth {path} {depth}, harus 8")
+            if colour != 2:
+                _bail(f"colour type {path} {colour}, harus 2 (RGB truecolour)")
+            if comp != 0 or filt != 0:
+                _bail(f"metode kompresi/filter {path} tidak standar")
+            if interlace not in (0, 1):
+                _bail(f"nilai interlace {path} {interlace} tidak dikenal")
+        elif name == b"IEND":
+            iend_seen = True
+            if len(payload) != 0:
+                _bail(f"chunk IEND {path} harus kosong")
+    if not ihdr_seen:
+        _bail(f"tidak ada chunk IHDR di {path}")
+    if b"IDAT" not in names_seen:
+        _bail(f"tidak ada chunk IDAT di {path} (PNG tanpa data piksel)")
+    if not iend_seen:
+        _bail(f"tidak ada chunk IEND di {path}")
+    if blob[-12:] != IEND_TRAILER:
+        _bail(f"12 byte terakhir {path} bukan chunk IEND yang benar")
     return width, height
+
+
+def _digest(blob):
+    return hashlib.sha256(blob).hexdigest()
 
 
 def main():
     here = Path(__file__).resolve().parent
     source = here / "art.png"
-    if not source.is_file():
-        fail(f"art.png missing next to {__file__}")
-
-    raw = source.read_bytes()
-    width, height = inspect_png(raw)
-    digest = hashlib.sha256(raw).hexdigest()
-
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    target.write_bytes(raw)
-
-    reread = target.read_bytes()
-    if hashlib.sha256(reread).hexdigest() != digest:
-        fail("written copy does not match art.png byte for byte")
-
-    print(f"wrote {target} ({len(raw)} bytes, {width}x{height}, sha256 {digest})")
-    return 0
+    try:
+        blob = _read_source(source)
+        width, height = _check_artwork(blob, source)
+        digest = _digest(blob)
+        if digest != EXPECTED_DIGEST:
+            _bail(f"sha256 {source} {digest} tidak sama dengan yang diharapkan")
+        if len(blob) != EXPECTED_SIZE:
+            _bail(f"ukuran {source} {len(blob)} byte, diharapkan {EXPECTED_SIZE}")
+        out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        target = out_dir / "entry.png"
+        target.write_bytes(blob)
+        if _digest(target.read_bytes()) != digest:
+            _bail(f"salinan {target} rusak: sha256 berubah setelah ditulis")
+        print(f"OK {target} {len(blob)} bytes {width}x{height} sha256={digest}")
+        return 0
+    except ArtworkProblem as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"ERROR: gagal menulis output: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
